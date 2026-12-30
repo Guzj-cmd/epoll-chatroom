@@ -7,12 +7,8 @@
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <sys/wait.h>
-#include <sys/ipc.h>
-#include <sys/msg.h>
 #include <sys/epoll.h>
 #include <fcntl.h>
-#include <time.h>
-
 
 #define PORT 8888
 #define BUF_LEN 1024
@@ -20,21 +16,19 @@
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t lock1 = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t not_empty = PTHREAD_COND_INITIALIZER; 
+pthread_cond_t not_empty1 = PTHREAD_COND_INITIALIZER;
+
 //在线用户的fd变量
 int online[1000];
 char wait_buf[1000][BUF_LEN];
 int wait_len[1000];
 int conn[MAX_CONNECTION];
 int head = 0, tail = 0;
-int qid;
 
-//系统消息队列
-struct message{
-    long type;
-    char comm_buf[BUF_LEN];
-};
-
+int pool[2];
+int fd[2][2];
 int epfd;
+
 //子进程调用函数
 static void* thr_fn(void* args)
 {
@@ -51,12 +45,13 @@ static void* thr_fn(void* args)
         }
 
         //取出连接
-        int connfd = conn[head++];
+        int connfd = conn[head];
+        head = (head + 1) % MAX_CONNECTION;
         pthread_mutex_unlock(&lock);
         printf("connection succeeded!\n");
     
-        char recv_buf[BUF_LEN] = {0};
-        int ret = read(connfd, recv_buf, BUF_LEN-1);
+        char rec_buf[BUF_LEN] = {0};
+        int ret = read(connfd, rec_buf, BUF_LEN-1);
 
         if (ret < 0)
         {
@@ -73,11 +68,11 @@ static void* thr_fn(void* args)
                 }
             }
             pthread_mutex_unlock(&lock1);
-            break;
+            continue;
         }
         else if (ret == 0)
         {
-            //此时客户端已经断开连接，则退出
+            //此时客户端已经断开连接
             printf("disconnect!\n");
             pthread_mutex_lock(&lock1);
             for(int i = 0;i < 1000;i++)
@@ -90,27 +85,51 @@ static void* thr_fn(void* args)
                 }
             }
             pthread_mutex_unlock(&lock1);
-            break;
+            continue;
         }
         else 
         {
+            //模拟网络延迟
+            usleep(200000);
+
             //进程内通信
-            printf("recv data: %s\n", recv_buf); 
+            printf("recv data: %s\n", rec_buf); 
             pthread_mutex_lock(&lock1);
             for(int i = 0;i < 1000;i++)
             {
                 if (online[i] != -1 && online[i] != connfd)
                 {
-                    write(online[i], recv_buf, ret);
+                    write(online[i], rec_buf, ret);
                 }
             }
             pthread_mutex_unlock(&lock1);
 
             //进程间通信
-            struct message m;
-            m.type = 2 - is_zijincheng;
-            strcpy(m.comm_buf, recv_buf);
-            msgsnd(qid, &m, ret+1, 0);
+            pthread_mutex_lock(&lock);
+            while (pool[0] == -1 && pool[1] == -1)
+            {
+                //等待
+                pthread_cond_wait(&not_empty1, &lock);
+            }
+
+            int i;
+            //借用连接
+            for(i = 0;i < 2;i++)
+            {
+                if(pool[i] != -1)
+                {
+                    pool[i] = -1;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&lock);
+
+            write(fd[i][is_zijincheng], rec_buf, ret);
+
+            pthread_mutex_lock(&lock);
+            pool[i] = fd[i][is_zijincheng];
+            pthread_cond_signal(&not_empty1);
+            pthread_mutex_unlock(&lock);
 
             //恢复通知
             struct epoll_event ev;
@@ -126,24 +145,20 @@ static void* thr_fn(void* args)
 //专门负责收信息广播的线程
 static void* broadcast(void* args)
 {
-    int is_zijincheng = *(int *)args;
+    int connfd = *(int *)args;
 
     while(1)
     {
-        //先在队列中寻找需要发送的消息
-        struct message a;
-        if (msgrcv(qid, &a, sizeof(a.comm_buf), is_zijincheng+1, 0) <0)
-        {
-            perror("recv failed!");
-        }
-        else 
+        char rec_buf[BUF_LEN];
+        int ret = read(connfd, rec_buf, BUF_LEN);
+        if(ret > 0)
         {
             pthread_mutex_lock(&lock1);
             for(int i = 0;i < 1000;i++)
             {
                 if (online[i] != -1)
                 {
-                    write(online[i], a.comm_buf, strlen(a.comm_buf));
+                    write(online[i], rec_buf, ret);
                 }
             }
             pthread_mutex_unlock(&lock1);
@@ -171,8 +186,11 @@ static void set_fl(int fd, int flags)
 int main(void)
 {
     int sockfd;
-    //创建队列
-    qid = msgget(IPC_PRIVATE, 0600);
+    
+    //建立连接
+    for(int i = 0;i < 2;i++) socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fd[i]);
+
+
     struct sockaddr_in serv_addr;
  
     //创建TCP套接字
@@ -181,6 +199,8 @@ int main(void)
     {
         perror("sock failed");
     } 
+
+    //设置为非阻塞模式
     set_fl(sockfd, O_NONBLOCK);
  
     //填充服务端地址结构体
@@ -196,13 +216,13 @@ int main(void)
     listen(sockfd, 5);
     printf("Server start success, listen port: %d\n", PORT);
 
-    //创建子进程,与此同时直接fork 100个子进程
+    //创建子进程,与此同时直接fork 2个子进程
     pid_t pid[2];
     int is_zijincheng = -1;
 
     //此时没有在线用户，置为-1
     for (int i = 0;i < 1000;i++) online[i] = -1;
-    for(int i = 0;i < 2;i++)
+    for (int i = 0;i < 2;i++)
     {
         pid[i] = fork();
         if(pid[i] < 0)
@@ -222,6 +242,9 @@ int main(void)
     //每个进程分别建立连接
     if(is_zijincheng != -1)
     {
+        //建立连接池
+        for(int i = 0;i < 2;i++)  pool[i] = fd[i][is_zijincheng];
+
         //创建监听管理器    
         struct epoll_event events[5];
         epfd = epoll_create1(0);
@@ -231,31 +254,20 @@ int main(void)
         epoll_ctl(epfd, EPOLL_CTL_ADD, sockfd, &ev);
         
         //开启多个线程
-        pthread_t tid[3];
+        pthread_t tid[4];
         pthread_create(&tid[0], NULL, thr_fn, &is_zijincheng);
         pthread_create(&tid[1], NULL, thr_fn, &is_zijincheng);
-        pthread_create(&tid[2], NULL, broadcast, &is_zijincheng);
-
-        //设置计时器
-        time_t shangcizaixian[1000];
-        for(int i=0;i<1000;i++) shangcizaixian[i] = 0;
+        pthread_create(&tid[2], NULL, broadcast, &fd[0][is_zijincheng]);
+        pthread_create(&tid[3], NULL, broadcast, &fd[1][is_zijincheng]);
+        
         while(1)
         {
-            //首先检查在线用户30s内是否发送消息，若没有发送消息则判断下线
-            for (int i = 0;i < 1000;i++)
-            {
-                if(online[i] != -1 && (time(NULL) - shangcizaixian[i]) >30)
-                {
-                    close(online[i]);
-                    online[i] = -1;
-                    shangcizaixian[i] = 0;
-                }
-            }
-            int n = epoll_wait(epfd, events, 5, 10000);
+            int n = epoll_wait(epfd, events, 5, -1);
             struct sockaddr_in client_addr;
             socklen_t client_len = sizeof(client_addr); 
             for (int i = 0;i < n;i++)
             {
+                //接受新客户端的连接
                 if(events[i].data.fd == sockfd)
                 {
                     ev.data.fd = accept(sockfd, (struct sockaddr *)&client_addr, &client_len);
@@ -271,24 +283,17 @@ int main(void)
                         if (online[j] == -1)
                         {
                             online[j] = ev.data.fd;
-                            shangcizaixian[j] = time(NULL);
                             break;
                         }
                     }
                     pthread_mutex_unlock(&lock1);
                 }
+                //接受客户端的消息
                 else 
                 {
                     pthread_mutex_lock(&lock);
-                    conn[tail++] = events[i].data.fd;
-                    for(int j = 0;j<1000;j++)
-                    {
-                        if(online[j] == events[i].data.fd)
-                        {
-                            shangcizaixian[j] = time(NULL);
-                            break;
-                        }
-                    }
+                    conn[tail] = events[i].data.fd;
+                    tail = (tail + 1) % MAX_CONNECTION;
                     pthread_cond_signal(&not_empty);
                     pthread_mutex_unlock(&lock);
                 }
@@ -299,6 +304,7 @@ int main(void)
         pthread_join(tid[0], NULL);
         pthread_join(tid[1], NULL);
         pthread_join(tid[2], NULL);
+        pthread_join(tid[3], NULL);
     }
 
 
